@@ -1,194 +1,219 @@
 #!/bin/bash
-# Build Mesa's radeonsi for the Galaxy A56's iOS 16.5 (20F66, iPhone X: arm64-apple-ios16.5), over the amdgpu virtio
-# native context and the Darwin vdrm backend (docs/a56-gpu.md section 3), and the guest tool oneios-amdgpu-probe.
+# The Galaxy A56's OpenGL ES, OneiOSRadeonGL.bundle, for iOS 16.5 (20F66, the iPhone X build: arm64): Mesa's GLES
+# frontend over the A56's Gallium screen as the GLD/GLI plug-in OpenGLES loads by the accelerator's IOGLESBundleName
+# (NegroniGL of iOSPlus10, ported: userland/metal-amd/gl/NOTICE). docs/a56-gpu.md section 4a.
 #
-#   userland/metal-amd/build.sh            mesa, then probe (about 10 minutes the first time on the build laptop)
-#   userland/metal-amd/build.sh mesa       Mesa set up and liboneios_radeonsi.dylib built (and the Metal layer's hook)
-#   userland/metal-amd/build.sh probe      oneios-amdgpu-probe (needs mesa's build directory)
-#   METAL_AMD_OUT=DIR ...                  another output folder (default out/metal-amd)
+#   userland/metal-amd/gl/build.sh MESA_SRC MESA_BUILD   the guest Mesa stage's hook (userland/metal-amd/build.sh
+#        mesa, after the Metal layer's): copies userland/metal-amd/gl to MESA_SRC/src/gallium/targets/oneios-gl,
+#        applies patches/mesa/5101-oneios-gl-target.patch once, turns GLES on (-Dgles2=enabled), builds the bundle's
+#        executable and oneios-gl-probe in MESA_BUILD (radeonsi through K3 when the tree has targets/oneios-radeonsi),
+#        then `plugin MESA_BUILD`
+#   userland/metal-amd/gl/build.sh host                  the host test's Mesa: external/mesa-droidvm at its pin +
+#        5101, softpipe only, GLES, in $OUT/host-build: oneios_gl_test (host-test.sh runs it)
+#   userland/metal-amd/gl/build.sh mesa-ios              the same Mesa for arm64-apple-ios16.5, softpipe only, in
+#        $OUT/mesa-ios: a bundle to check the link with before the guest Mesa stage's radeonsi (its gate then gives every
+#        process but backboardd softpipe, and backboardd no GL)
+#   userland/metal-amd/gl/build.sh plugin [MESA_BUILD]   the bundle $OUT/OneiOSRadeonGL.bundle (Info.plist,
+#        OneiOSRadeonGL, oneios-target "iPhone10,3 20F66") and $OUT/oneios-gl-probe from MESA_BUILD (default
+#        $OUT/mesa-ios), signed (`oneios-tool ios sign`), checked against out/ios16-tbd (`ios macho-check`)
 #
-# What is built, into $METAL_AMD_OUT/ios:
-#   liboneios_radeonsi.dylib   radeonsi (ACO, no LLVM), its amdgpu winsys and Mesa's amdgpu virtio context, exporting
-#                              oneios_radeonsi_screen_create (src/gallium/targets/oneios-radeonsi/oneios_radeonsi.h); install
-#                              name @loader_path/liboneios_radeonsi.dylib: it goes beside the Metal plug-in that links it
-#   oneios-amdgpu-probe        the lasting guest tool: device, capset facts, a guest BO, a GFX NOP IB and its fence; with
-#                              --screen the radeonsi screen and a clear read back (one PASS or FAIL line a step)
-#   oneios-radeonsi.build.txt  the SDK, stubs, target, Mesa and libdrm pins, the patches, sizes and CDHashes
-# Both binaries are signed by `oneios-tool ios sign` and checked by `oneios-tool ios macho-check` against the 20F66 stubs.
-#
-# How: external/mesa-droidvm (cecc0e9, MIT) is cloned into $METAL_AMD_OUT/mesa (never changed in place) and
-# userland/metal-amd/patches/mesa/*.patch are applied in name order (0001-4999 this build's; 5xxx-air-*.patch the Metal
-# layer's, after them). The clone is made again when the patch set changes. Darwin has no DRM: the build takes libdrm's
-# headers and its amdgpu library from the libdrm release Mesa's own wrap pins (subprojects/libdrm.wrap: 2.4.133, its
-# sha256 checked; fetched once into $METAL_AMD_OUT/dl), and patch 0001's src/oneios/oneios_drm.c answers the DRM calls.
-# meson cross build, release, -Dgallium-drivers=radeonsi -Damdgpu-virtio=true -Dllvm=disabled -Damd-use-llvm=false
-# -Doneios-radeonsi-screen=true, no GL, EGL or Vulkan; the compilers are scripts/ios/ios-clang (links through ios-ld
-# against the 20F66 stubs). The build directory is set up again when the cross file's inputs change.
-# The Metal layer's hook: after `mesa`, when userland/metal-amd/air/build.sh exists it is run as
-#   userland/metal-amd/air/build.sh MESA_SOURCE_DIR MESA_BUILD_DIR
-# and then the OpenGL ES hook (userland/metal-amd/gl/build.sh MESA_SOURCE_DIR MESA_BUILD_DIR: GLES turned on in this
-# build, OneiOSRadeonGL.bundle with radeonsi through K3 and oneios-gl-probe in $METAL_AMD_OUT/gl; docs/a56-gpu.md 4a).
-#
-# Needs: scripts/setup/ios-toolchain.sh's toolchain (Linux: the SDK from xtool, ld64 in out/ios-toolchain), the 20F66
-# stubs (out/ios16-tbd: docs/building.md section 9), external/mesa-droidvm (scripts/setup/get-references.sh), meson,
-# ninja, bison, flex, llvm-ar, python3 with mako and PyYAML (Mesa's meson build: its Python, not this project's), curl or
-# an already fetched libdrm-2.4.133.tar.xz in $METAL_AMD_OUT/dl. Disk: about 1.5 GB.
+# Settings (environment): METAL_AMD_GL_OUT (default out/metal-amd-gl; the guest hook writes beside MESA_BUILD:
+# MESA_BUILD/../gl), IOS_TBD (default out/ios16-tbd of this tree, else of the main checkout), IOS_LD, JOBS.
+# Needs: meson, ninja, bison, flex, llvm-strip, clang, sh and awk (gen-gli.sh, plugin/gen-gld.sh); Mesa's own build
+# needs python3 with mako and pyyaml (Mesa's Python, not this project's). Disk: about 700 MB a Mesa build.
 set -euo pipefail
-ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-cd "$ROOT"
-HERE=$ROOT/userland/metal-amd
-OUT=${METAL_AMD_OUT:-$ROOT/out/metal-amd}
-EXT=${ONEIOS_EXTERNAL:-$ROOT/external}
-# K4: 20F66 is the iPhone X's build: arm64, its own stubs.
-export IOS_TBD=${IOS_TBD:-$ROOT/out/ios16-tbd} IOS_MIN=${IOS_MIN:-16.5}
-export IOS_TARGET=${IOS_TARGET:-arm64-apple-ios$IOS_MIN}
-. "$ROOT/scripts/ios/env.sh"
-. "$ROOT/scripts/lib/oneios-tool.sh"
-oneios_tool "$ROOT"
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+ROOT=$(cd "$HERE/../../.." && pwd)
+OUT=${METAL_AMD_GL_OUT:-$ROOT/out/metal-amd-gl}
 JOBS=${JOBS:-$(getconf _NPROCESSORS_ONLN)}
-MESA_PIN=cecc0e96d7193c72356a31abb0cc589e4fc0415e
-SRC=$OUT/mesa
-BUILD=$OUT/build-ios
-DEST=$OUT/ios
-say() { echo "metal-amd: $*"; }
+MESA_PIN=cecc0e9                         # external/mesa-droidvm (docs/references.md): the guest Mesa stage's Mesa
+TARGET_ID="iPhone10,3 20F66"             # K3/K4: the image this bundle is for
+TARGET=src/gallium/targets/oneios-gl
+say() { echo "metal-amd-gl: $*"; }
 
-[ -f "$IOS_TBD/usr/lib/libSystem.B.tbd" ] || { echo "metal-amd: no 20F66 stubs in $IOS_TBD (docs/building.md section 9)" >&2; exit 1; }
-
-# The patch set's identity: the clone is made again when it changes.
-patch_list() { ls "$HERE"/patches/mesa/*.patch 2>/dev/null | LC_ALL=C sort; }
-patch_sum() { patch_list | while read -r p; do printf '%s ' "$(basename "$p")"; cksum < "$p"; done; }
-
-# libdrm: Mesa's own pin of it (subprojects/libdrm.wrap), fetched once and checked.
-libdrm() {
-  local wrap=$EXT/mesa-droidvm/subprojects/libdrm.wrap dir url sum file
-  dir=$(sed -n 's/^directory = //p' "$wrap")
-  url=$(sed -n 's/^source_url = //p' "$wrap")
-  sum=$(sed -n 's/^source_hash = //p' "$wrap")
-  file=$OUT/dl/$(sed -n 's/^source_filename = //p' "$wrap")
-  LIBDRM=$OUT/$dir
-  [ -f "$LIBDRM/amdgpu/amdgpu_vamgr.c" ] && return 0
-  mkdir -p "$OUT/dl"
-  [ -f "$file" ] || { say "fetching $url"; curl -sSLfo "$file.part" "$url" && mv "$file.part" "$file"; }
-  echo "$sum  $file" | sha256sum -c --quiet - || { echo "metal-amd: $file: not the sha256 Mesa's wrap pins" >&2; exit 1; }
-  tar -C "$OUT" -xf "$file"
-  say "libdrm $dir unpacked in $LIBDRM"
+# Our sources into a Mesa tree (copied, not linked: the tree stays whole when this checkout moves), and 5101 once.
+into_mesa() {
+  local src=$1 p=$HERE/patches/mesa/5101-oneios-gl-target.patch
+  [ -f "$src/meson.options" ] || { echo "metal-amd-gl: $src is no Mesa tree" >&2; exit 1; }
+  rm -rf "${src:?}/$TARGET"
+  mkdir -p "$src/$TARGET"
+  (cd "$HERE" && tar cf - --exclude=build.sh --exclude=host-test.sh --exclude=patches --exclude=NOTICE .) |
+    tar xf - -C "$src/$TARGET"
+  if ! git -C "$src" apply --reverse --check "$p" 2>/dev/null; then
+    git -C "$src" apply "$p"
+    say "applied $(basename "$p") to $src"
+  fi
 }
 
-source_tree() {
-  [ -d "$EXT/mesa-droidvm/.git" ] || { echo "metal-amd: no external/mesa-droidvm (scripts/setup/get-references.sh mesa-droidvm)" >&2; exit 1; }
-  local want
-  want=$(patch_sum)
-  if [ -d "$SRC/.git" ] && [ "$(cat "$OUT/mesa.patches" 2>/dev/null)" != "$want" ]; then
-    say "the patch set changed: $SRC made again"
-    rm -rf "${SRC:?}" "${BUILD:?}"
+# The pinned Mesa, in a clone of its own (the objects shared with external/mesa-droidvm, which stays untouched)
+mesa_tree() {
+  local src=$OUT/mesa-src
+  [ -d "$ROOT/external/mesa-droidvm/.git" ] ||
+    { echo "metal-amd-gl: no external/mesa-droidvm (scripts/setup/get-references.sh mesa-droidvm)" >&2; exit 1; }
+  if [ ! -d "$src/.git" ]; then
+    git clone -q --shared --no-checkout "$ROOT/external/mesa-droidvm" "$src"
+    git -C "$src" checkout -q "$MESA_PIN"
   fi
-  if [ ! -d "$SRC/.git" ]; then
-    git clone -q "$EXT/mesa-droidvm" "$SRC"
-    git -C "$SRC" checkout -q "$MESA_PIN"
-    patch_list | while read -r p; do
-      git -C "$SRC" apply "$p" || { echo "metal-amd: $(basename "$p") does not apply to $MESA_PIN" >&2; exit 1; }
-      say "applied $(basename "$p")"
-    done
-    printf '%s\n' "$want" > "$OUT/mesa.patches"
-  fi
-  [ "$(git -C "$SRC" rev-parse HEAD)" = "$MESA_PIN" ] || { echo "metal-amd: $SRC is not at $MESA_PIN" >&2; exit 1; }
+  [ "$(git -C "$src" rev-parse --short=7 HEAD)" = "$MESA_PIN" ] || { echo "metal-amd-gl: $src is not at $MESA_PIN" >&2; exit 1; }
+  into_mesa "$src"
 }
 
-cross_file() {
-  local ar
-  ar=$(command -v llvm-ar || true)
-  [ "$IOS_HOST" = Darwin ] && [ -z "$ar" ] && ar=$(/usr/bin/xcrun --sdk iphoneos --find ar)
-  [ -n "$ar" ] || { echo "metal-amd: no llvm-ar" >&2; exit 1; }
-  # -D_DARWIN_C_SOURCE: flex 2.6.10's scanners define _POSIX_C_SOURCE, which hides Darwin's extensions (docs/gpu.md 7).
-  cat <<EOF
+# Mesa's options for GLES alone (no desktop GL, EGL, GLX, Vulkan or window system: the frontend is ours)
+MESA_OPTS=(--wrap-mode=nofallback -Dplatforms= -Dvulkan-drivers= -Dglx=disabled -Degl=disabled -Dgbm=disabled
+  -Dllvm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=enabled -Dzstd=disabled -Dexpat=disabled -Dvalgrind=disabled
+  -Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= -Dtools= -Dgallium-va=disabled
+  -Dgallium-mediafoundation=disabled -Dlmsensors=disabled -Dbuild-tests=false -Dshader-cache=disabled)
+
+host() {
+  mesa_tree
+  local b=$OUT/host-build
+  [ -f "$b/build.ninja" ] || meson setup "$b" "$OUT/mesa-src" --buildtype=debugoptimized "${MESA_OPTS[@]}" \
+    -Dgallium-drivers=softpipe
+  ninja -C "$b" -j "$JOBS" "$TARGET/oneios_gl_test"
+  say "host: $b/$TARGET/oneios_gl_test"
+}
+
+# The iOS 16.5 toolchain (K4): scripts/ios/env.sh with the 20F66 stubs, behind wrappers so that meson and ninja get
+# the same compiler every time (userland/metal-amd/air/build.sh's way).
+ios_env() {
+  local main=/home/akshay/Documents/GitHub/OneiOS
+  [ -d "$ROOT/out/ios16-tbd" ] && : "${IOS_TBD:=$ROOT/out/ios16-tbd}" || : "${IOS_TBD:=$main/out/ios16-tbd}"
+  [ -x "$ROOT/out/ios-toolchain/cctools/bin/ld" ] && : "${IOS_LD:=$ROOT/out/ios-toolchain/cctools/bin/ld}" ||
+    : "${IOS_LD:=$main/out/ios-toolchain/cctools/bin/ld}"
+  export IOS_TBD IOS_LD IOS_MIN=16.5 IOS_TARGET=arm64-apple-ios16.5
+  [ -f "$IOS_TBD/usr/lib/libSystem.B.tbd" ] || { echo "metal-amd-gl: no 20F66 stubs at $IOS_TBD (docs/building.md)" >&2; exit 1; }
+  . "$ROOT/scripts/ios/env.sh"
+  BIN=$OUT/ios16-bin
+  mkdir -p "$BIN"
+  for t in clang clang++; do
+    printf '#!/bin/sh\nIOS_TBD=%s IOS_LD=%s IOS_MIN=16.5 IOS_TARGET=arm64-apple-ios16.5 exec %s "$@"\n' \
+      "$IOS_TBD" "$IOS_LD" "$ROOT/scripts/ios/ios-$t" > "$BIN/$t"
+    chmod +x "$BIN/$t"
+  done
+}
+
+mesa_ios() {
+  mesa_tree
+  ios_env
+  local b=$OUT/mesa-ios cross=$OUT/ios16.cross
+  cat > "$cross" <<EOF
 [binaries]
-c = '$IOS_DIR/ios-clang'
-cpp = '$IOS_DIR/ios-clang++'
-objc = '$IOS_DIR/ios-clang'
-ar = '$ar'
-strip = '$IOS_CCTOOLS/strip'
-pkg-config = '/usr/bin/false'
+c = '$BIN/clang'
+cpp = '$BIN/clang++'
+objc = '$BIN/clang'
+ar = 'llvm-ar'
+strip = 'llvm-strip'
+pkg-config = 'false'
+
+[built-in options]
+c_args = ['-D_DARWIN_C_SOURCE']
+cpp_args = ['-D_DARWIN_C_SOURCE']
+
 [host_machine]
 system = 'darwin'
+subsystem = 'ios'
 cpu_family = 'aarch64'
 cpu = 'arm64'
 endian = 'little'
+
 [properties]
 needs_exe_wrapper = true
-[built-in options]
-c_args = ['-D_DARWIN_C_SOURCE', '-fstack-protector-strong']
-cpp_args = ['-D_DARWIN_C_SOURCE', '-fstack-protector-strong']
-objc_args = ['-D_DARWIN_C_SOURCE']
 EOF
-  # What the file was made from (the SDK, the target, the stubs, the compiler): a change sets the build up again.
-  printf '# %s %s %s %s %s\n' "$IOS_SDK" "$IOS_TARGET" "$IOS_TBD" "$("$IOS_CLANG" --version | head -1)" "$IOS_LD_VERSION"
+  [ -f "$b/build.ninja" ] || meson setup "$b" "$OUT/mesa-src" --cross-file "$cross" --buildtype=release -Db_ndebug=true \
+    "${MESA_OPTS[@]}" -Dgallium-drivers=softpipe
+  ninja -C "$b" -j "$JOBS" "$TARGET/OneiOSRadeonGL.bin" "$TARGET/oneios-gl-probe"
+  say "mesa-ios: $b/$TARGET/OneiOSRadeonGL.bin (softpipe only: no GPU screen)"
 }
 
-mesa() {
-  libdrm
-  source_tree
-  local cross=$OUT/ios.cross now
-  now=$(cross_file)
-  if [ -f "$BUILD/build.ninja" ] && [ "$(cat "$cross" 2>/dev/null)" != "$now" ]; then
-    say "the cross file's inputs changed: $BUILD set up again"
-    rm -rf "${BUILD:?}"
-  fi
-  printf '%s\n' "$now" > "$cross"
-  if [ ! -f "$BUILD/build.ninja" ]; then
-    # Mesa's build runs its own Python (mako); nothing of this project's.
-    meson setup "$BUILD" "$SRC" --cross-file "$cross" --wrap-mode=nodownload \
-      -Dbuildtype=release -Db_ndebug=true \
-      -Dgallium-drivers=radeonsi -Damdgpu-virtio=true -Dllvm=disabled -Damd-use-llvm=false \
-      -Doneios-radeonsi-screen=true -Doneios-libdrm-dir="$LIBDRM" \
-      -Dvulkan-drivers= -Dplatforms= -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled \
-      -Dgles2=disabled -Dxmlconfig=disabled -Dtools= -Dbuild-tests=false -Dvideo-codecs= -Dvalgrind=disabled \
-      -Dlibunwind=disabled -Dlmsensors=disabled -Dzstd=disabled -Dexpat=disabled -Dgallium-va=disabled \
-      -Dgallium-rusticl=false -Dshader-cache=disabled -Dvulkan-layers= -Dperfetto=false \
-      > "$OUT/meson-setup-ios.log" 2>&1 || { tail -30 "$OUT/meson-setup-ios.log" >&2; exit 1; }
-  fi
-  ninja -C "$BUILD" -j "$JOBS" src/gallium/targets/oneios-radeonsi/liboneios_radeonsi.dylib
-  mkdir -p "$DEST"
-  install -m 755 "$BUILD/src/gallium/targets/oneios-radeonsi/liboneios_radeonsi.dylib" "$DEST/"
-  "$ONEIOS_TOOL" ios sign --identifier com.oneios.radeonsi "$DEST/liboneios_radeonsi.dylib" | tee "$DEST/liboneios_radeonsi.dylib.cdhash"
-  "$ONEIOS_TOOL" ios macho-check --arch arm64 --tbd "$IOS_TBD" "$DEST/liboneios_radeonsi.dylib" | tee "$DEST/liboneios_radeonsi.dylib.check.txt"
-  if [ -x "$HERE/air/build.sh" ]; then
-    say "the Metal layer's hook: $HERE/air/build.sh $SRC $BUILD"
-    "$HERE/air/build.sh" "$SRC" "$BUILD"
-  fi
-  # OpenGL ES for CoreAnimation (OneiOSRadeonGL, docs/a56-gpu.md 4a): GLES on in this build and the bundle, in $OUT/gl
-  if [ -x "$HERE/gl/build.sh" ]; then
-    say "the OpenGL ES hook: $HERE/gl/build.sh $SRC $BUILD"
-    METAL_AMD_GL_OUT="$OUT/gl" "$HERE/gl/build.sh" "$SRC" "$BUILD"
-  fi
-}
-
-probe() {
-  [ -f "$BUILD/build.ninja" ] || { echo "metal-amd: no $BUILD: run the mesa step first" >&2; exit 1; }
-  ninja -C "$BUILD" -j "$JOBS" src/gallium/targets/oneios-radeonsi/oneios-amdgpu-probe
-  mkdir -p "$DEST"
-  install -m 755 "$BUILD/src/gallium/targets/oneios-radeonsi/oneios-amdgpu-probe" "$DEST/"
-  "$ONEIOS_TOOL" ios sign --identifier com.oneios.amdgpu-probe "$DEST/oneios-amdgpu-probe" | tee "$DEST/oneios-amdgpu-probe.cdhash"
-  "$ONEIOS_TOOL" ios macho-check --arch arm64 --tbd "$IOS_TBD" "$DEST/oneios-amdgpu-probe" | tee "$DEST/oneios-amdgpu-probe.check.txt"
-}
-
-record() {
-  local r=$DEST/oneios-radeonsi.build.txt f
-  {
-    echo "sdk $IOS_SDK_VERSION ($IOS_SDK)"
-    echo "target $IOS_TARGET; stubs $IOS_TBD; linker ld64-$IOS_LD_VERSION; $("$IOS_CLANG" --version | head -1)"
-    echo "mesa external/mesa-droidvm $MESA_PIN; libdrm $(basename "$LIBDRM") ($(sed -n 's/^source_hash = //p' "$EXT/mesa-droidvm/subprojects/libdrm.wrap"))"
-    patch_sum | sed 's/^/patch /'
-    for f in liboneios_radeonsi.dylib oneios-amdgpu-probe; do
-      [ -f "$DEST/$f" ] && echo "$f $(wc -c < "$DEST/$f") bytes, cdhash $(cut -d' ' -f1 "$DEST/$f.cdhash")"
+# Why does Mesa refuse the GLES context (backboardd: "GLES 3.0 context failed: 2", 2 = ST_CONTEXT_ERROR_BAD_API)?
+# The answer is in Mesa's own code, which is only here once the tree is downloaded: so the build writes it down. The
+# report holds the options this Mesa was configured with, every place Mesa returns BAD_API, the whole of
+# st_api_create_context, the two enums and the HAVE_ defines the compile used. It goes to the build log and to
+# $OUT/mesa-context-report.txt. It never fails the build (a report is not worth a broken bundle).
+mesa_report() {
+  local src=$1 b=$2 rep=${OUT:?}/mesa-context-report.txt
+  mkdir -p "$OUT"
+  (
+    set +e +o pipefail
+    echo "== Mesa $(git -C "$src" rev-parse --short=12 HEAD 2>/dev/null) ($(git -C "$src" describe --tags --always 2>/dev/null)); VERSION $(cat "$src/VERSION" 2>/dev/null)"
+    echo; echo "== meson options of this build ($b)"
+    meson introspect "$b" --buildoptions 2>/dev/null | python3 -c '
+import json,sys
+want={"opengl","gles1","gles2","gallium-drivers","platforms","egl","glx","llvm","shader-cache"}
+for o in json.load(sys.stdin):
+    if o["name"] in want: print("  %-16s = %s" % (o["name"], o["value"]))' 2>/dev/null
+    echo; echo "== every BAD_API / BAD_VERSION in Mesa's state tracker and frontends"
+    grep -rn "ST_CONTEXT_ERROR_BAD_API\|ST_CONTEXT_ERROR_BAD_VERSION" "$src/src/mesa" "$src/src/gallium/frontends" \
+      "$src/src/gallium/include" 2>/dev/null
+    echo; echo "== st_api_create_context, whole"
+    local f
+    for f in $(grep -rl "^st_api_create_context" "$src/src/mesa" "$src/src/gallium/frontends" 2>/dev/null); do
+      echo "--- $f"
+      awk '/^st_api_create_context/ { on=1; n=NR-2 } on { print } on && /^}/ { exit }' "$f"
     done
-  } > "$r"
-  say "record $r"
+    echo; echo "== enum st_context_error"
+    grep -rn -A9 "^enum st_context_error" "$src/src/gallium/include" "$src/src/mesa" 2>/dev/null | head -24
+    echo; echo "== enum gl_api"
+    grep -rn -A8 "^typedef enum\|^enum gl_api" "$src/src/mapi" "$src/src/mesa/main" 2>/dev/null | grep -B1 -A8 "API_OPENGL_COMPAT" | head -24
+    echo; echo "== HAVE_ defines of the state tracker's compile"
+    grep -o -- "-DHAVE_[A-Z_0-9]*" "$b/compile_commands.json" 2>/dev/null | sort | uniq -c | sort -rn | head -40
+    echo; echo "== our request (gl_core.c ngl_create)"
+    grep -n "attribs\|API_OPENGLES2" "$HERE/gl_core.c" | head -20
+  ) > "$rep" 2>&1
+  say "context report: $rep"
+  echo "::group::mesa-context-report" 2>/dev/null
+  sed -n '1,400p' "$rep"
+  echo "::endgroup::" 2>/dev/null
+  return 0
 }
 
-say "SDK $IOS_SDK_VERSION ($IOS_SDK); stubs $IOS_TBD; target $IOS_TARGET; out $OUT"
-case "${1:-all}" in
-  mesa) mesa; record ;;
-  probe) libdrm; probe; record ;;
-  all) mesa; probe; record ;;
-  *) sed -n '2,8p' "$0"; exit 2 ;;
+# The guest Mesa stage's call: its tree and its build directory (set up by its own meson setup, GLES off)
+guest_mesa() {
+  local src=$1 b=$2
+  [ -f "$b/build.ninja" ] || { echo "metal-amd-gl: $b is no meson build directory" >&2; exit 1; }
+  # the guest stage's compilers (scripts/ios/ios-clang) read the target from the environment at every call: K4's, here
+  # too, so that a call of this hook on its own does not compile for the SDK's default (arm64e, iOS 27)
+  ios_env
+  into_mesa "$src"
+  # GLES, and softpipe beside radeonsi: the CPU stand-in of every process but backboardd when radeonsi does not open there
+  # (CoreImage dies on a nil EAGLContext: gl_core.c softpipe_allowed)
+  local drivers=softpipe
+  [ -f "$src/src/gallium/targets/oneios-radeonsi/oneios_radeonsi.c" ] && drivers=radeonsi,softpipe
+  meson configure "$b" -Dgles2=enabled -Dgallium-drivers=$drivers
+  ninja -C "$b" -j "$JOBS" "$TARGET/OneiOSRadeonGL.bin" "$TARGET/oneios-gl-probe"
+  local screen=softpipe
+  [ -f "$src/src/gallium/targets/oneios-radeonsi/oneios_radeonsi.c" ] && screen="radeonsi (K3) and softpipe"
+  say "$b/$TARGET/OneiOSRadeonGL.bin (screen: $screen)"
+  OUT=${METAL_AMD_GL_OUT:-$(cd "$b/.." && pwd)/gl}
+  mesa_report "$src" "$b" || true
+  plugin "$b"
+}
+
+plugin() {
+  local mesa_build=${1:-$OUT/mesa-ios}
+  local exe=$mesa_build/$TARGET/OneiOSRadeonGL.bin probe=$mesa_build/$TARGET/oneios-gl-probe
+  [ -f "$exe" ] || { echo "metal-amd-gl: no $exe (build.sh mesa-ios, or the guest Mesa stage's build)" >&2; exit 1; }
+  ios_env
+  . "$ROOT/scripts/lib/oneios-tool.sh"
+  oneios_tool "$ROOT"
+  local bundle=$OUT/OneiOSRadeonGL.bundle
+  rm -rf "$bundle"
+  mkdir -p "$bundle"
+  cp "$HERE/plugin/Info.plist" "$bundle/Info.plist"
+  llvm-strip -x -o "$bundle/OneiOSRadeonGL" "$exe"
+  echo "$TARGET_ID" > "$bundle/oneios-target"
+  "$ONEIOS_TOOL" ios sign "$bundle/OneiOSRadeonGL"
+  cp "$probe" "$OUT/oneios-gl-probe"
+  "$ONEIOS_TOOL" ios sign "$OUT/oneios-gl-probe"
+  "$ONEIOS_TOOL" ios macho-check --arch arm64 --tbd "$IOS_TBD" "$bundle/OneiOSRadeonGL" "$OUT/oneios-gl-probe" |
+    tee "$OUT/OneiOSRadeonGL.check.txt"
+  say "bundle $bundle (from $mesa_build), probe $OUT/oneios-gl-probe"
+}
+
+case "${1:-}" in
+  host) host ;;
+  mesa-ios) mesa_ios ;;
+  plugin) plugin "${2:-}" ;;
+  ''|-h|--help) sed -n '2,24p' "$0"; exit 2 ;;
+  *) [ $# -eq 2 ] || { sed -n '2,24p' "$0"; exit 2; }; guest_mesa "$1" "$2" ;;
 esac
