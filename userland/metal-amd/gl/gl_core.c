@@ -165,6 +165,26 @@ ngl_get_param(struct pipe_frontend_screen *fs, enum st_manager_param param)
 	return 0;
 }
 
+/*
+ * The Galaxy A56 (Xclipse 540): Mesa computes less than GLES 3.0 for it, so every context fails with
+ * ST_CONTEXT_ERROR_BAD_VERSION, backboardd's gate closes and the CPU composites (phone 2026-12-09). Ask for 3.1;
+ * the preflight still has to draw correctly before CoreAnimation gets a context. This must run before the first
+ * context: Mesa reads the variable once and keeps the answer. A value already set wins (2.0: as before this).
+ * The line names the likely missing caps.
+ */
+static void
+xclipse_gles_version(struct pipe_screen *screen)
+{
+	if (strstr(screen->get_name(screen), "Xclipse") == NULL) {
+		return;
+	}
+	setenv("MESA_GLES_VERSION_OVERRIDE", "3.1", 0);
+	ngl_logc('I', "SCR", "GLES %s glsl %d essl %d msaa4 %d", getenv("MESA_GLES_VERSION_OVERRIDE"),
+	    (int)screen->caps.glsl_feature_level, (int)screen->caps.essl_feature_level,
+	    screen->is_format_supported(screen, PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_TEXTURE_2D, 4, 4,
+	        PIPE_BIND_RENDER_TARGET) ? 1 : 0);
+}
+
 bool
 ngl_init(void)
 {
@@ -199,6 +219,7 @@ ngl_init(void)
 				f->screen = screen;
 				f->get_param = ngl_get_param;  /* called by every st_api_create_context */
 				ngl_image_hooks(f);     /* before any context: st reads them at creation */
+				xclipse_gles_version(screen);
 				fscreen = f;
 				ngl_logc('I', "SCR", "screen %s (%s)%s", screen->get_name(screen), screen->get_vendor(screen),
 				    soft ? ", softpipe: the CPU draws" : "");
