@@ -1075,3 +1075,18 @@ exposed why guest `radeonsi` screen creation failed:
 arguments for owner-hide-vmm=wifip2pd` and `camera: no room in the boot arguments for owner-hide-vmm=cameracaptured`
 because the A56's combined boot arguments hit XNU's `BOOT_LINE_LENGTH` limit (550 bytes); that lives in `runtime/xnuhost`
 boot-arg assembly and is tracked separately from the GPU fixes above.
+
+## 8. GLES context refused on the A56, and slow display buffers (2026-12-09)
+
+Report from an `SM-A566E` (Android 17, OneOS 0.5.144, runtime 0.1.71, iOS 16.5).
+
+- `radeonsi` opens, then `RG E CTX GLES 3.0 context failed: 2` (BAD_VERSION), the preflight fails and backboardd's gate
+  closes: the CPU composites. `gl_core.c` now sets `MESA_GLES_VERSION_OVERRIDE=3.1` for an Xclipse screen before the
+  first context (a value already set wins). The preflight still guards CoreAnimation. Which cap Mesa finds missing is
+  not known; the new `RG I SCR GLES ... glsl ... essl ... msaa4 ...` line records the likely ones.
+- Metal fence waits: 2 s to 10 s (chronod's command buffers timed out and later submissions still retired). A
+  mitigation; the cause of the slow fences is not known.
+- Not fixed: the display helper waits up to about 4.9 s for a buffer, in both the `ahb` and the `window` path, so few
+  frames reach the panel. The report has no SurfaceFlinger log to say why.
+
+Not compiled against Mesa and not booted.
