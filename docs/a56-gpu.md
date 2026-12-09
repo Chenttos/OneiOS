@@ -1090,3 +1090,22 @@ Report from an `SM-A566E` (Android 17, OneOS 0.5.144, runtime 0.1.71, iOS 16.5).
   frames reach the panel. The report has no SurfaceFlinger log to say why.
 
 Not compiled against Mesa and not booted.
+
+## 9. Black screen after the ES 3.1 change: backboardd killed in the GL bundle (2026-12-09)
+
+Bug report `oneios-bug-report-20261209-165456`: boot reaches SpringBoard, `backboardd` is killed 31 times (SIGKILL),
+the panel stays black. Every kill is the same `sheng-exc` dump: `exception type=0xa code=0x9000000` (EXC_CRASH, SIGKILL),
+about 10 ms after `RG I GATE OneiOSRadeonGL.bundle in backboardd`, with `x16=0x5A` and `svc #0x80` at `pc-8`: Darwin's
+`dup2`, called from inside OneiOSRadeonGL. The `MESA_GLES_VERSION_OVERRIDE` line of `gl_core.c` runs after the screen
+exists, so it is not reached: this is not caused by the ES 3.1 change.
+
+The only `dup2` of the screen creation is the stderr capture of patch 0005, which PR #155 turned off on Darwin
+(`#ifndef HAVE_VDRM_DARWIN`; `host-test.sh screen` fails if the Darwin constructor imports `dup2` or `pipe`). The
+source here is therefore already right, and the bundle on the phone was built from a Mesa tree without that guard.
+
+- Rebuild from a clean Mesa tree (`rm -rf` the tree and build directory under the build output, then
+  `userland/metal-amd/build.sh mesa`); `gl/build.sh plugin` now refuses to package a bundle that imports `dup2`
+  (`ONEIOS_GL_ALLOW_DUP2=1` skips the check).
+- No rebuild: put `oneios-gpu-amd-gl=0` into the `boot-args` of the image's `xnuhost.conf` (CPU composition), or
+  create an empty file `off` inside `OneiOSRadeonGL.bundle` of the staged GPU add-on (the gate closes in every process).
+- Proof on the next boot: no `sheng-exc: backboardd` lines, then `RG I SCR GLES 3.1 ...` and `RG I GATE preflight PASS`.
