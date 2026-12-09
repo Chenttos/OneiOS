@@ -112,11 +112,11 @@ rwa_unlock(int *guard)
    pthread_mutex_lock(&rwa_lock);                                                           \
    int rwa_guard_ __attribute__((cleanup(rwa_unlock), unused)) = 0
 
-/* Two seconds, the same wait air_run uses, and for the same reason: a dispatch nobody
- * waited for is not a result, and on this GPU one timeout wedges the core for the rest
- * of the boot, so every later dispatch would be vacuous too (docs/dev/air.md section 5).
+/* Ten seconds (two until 2026-12-09: on the Galaxy A56 chronod's command buffers were failed at two, and later
+ * submissions still retired). A dispatch nobody waited for is not a result, and on this GPU one timeout wedges the
+ * core for the rest of the boot, so every later dispatch would be vacuous too (docs/dev/air.md section 5).
  */
-#define RWA_FENCE_TIMEOUT_NS 2000000000ull
+#define RWA_FENCE_TIMEOUT_NS 10000000000ull
 
 /* How many texture slots a dispatch fills, and the bound is not Gallium's 32: sixteen
  * is where air_run stops, by name, and that refusal is what keeps freedreno's own
@@ -3687,7 +3687,7 @@ finish_or_say_why(struct rwa_device *device, bool required, const char *what,
                                             RWA_FENCE_TIMEOUT_NS);
    device->screen->fence_reference(device->screen, &fence, NULL);
    if (!done) {
-      say(why, why_size, "the GPU did not finish the %s within two seconds. Anything in "
+      say(why, why_size, "the GPU did not finish the %s within ten seconds. Anything in "
                          "the buffers is what was put there, not what the shader "
                          "computed. The likeliest reason is the shader's input: a "
                          "kernel whose buffers carry counts, indices or sentinels, "
@@ -4819,7 +4819,7 @@ rwa_fence_wait(struct rwa_device *device, void *handle, char *why, size_t why_si
    bool done = device->screen->fence_finish(device->screen, NULL, fence, RWA_FENCE_TIMEOUT_NS);
    device->screen->fence_reference(device->screen, &fence, NULL);
    if (!done) {
-      say(why, why_size, "the GPU did not finish a command buffer within two seconds");
+      say(why, why_size, "the GPU did not finish a command buffer within ten seconds");
       return -1;
    }
    return 0;
