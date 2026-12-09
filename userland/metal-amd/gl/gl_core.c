@@ -56,6 +56,27 @@ struct ngl_ctx {
 	int api;
 };
 
+/*
+ * backboardd's sandbox denies unix syscall 90 (dup2) and kills the process: "Sandbox: backboardd(57) deny(1)
+ * syscall-unix 90", then SIGKILL, 6-10 ms after the gate opens (phone 2026-12-09, 31 and 14 restarts, black screen).
+ * The call came from inside this bundle (the return address is in its text) and no source of ours or of patch 0005
+ * makes it, so it is somewhere in the Mesa code linked in. A definition here binds every call of this image to it
+ * (two-level namespace: the image's own symbol wins over libSystem's): the call fails with EPERM, as a denied call
+ * would without the kill, and the first one is logged with its address (subtract the bundle's base from the GATE
+ * line) so the caller can be named. Mesa's callers (stderr capture, stdio redirection) check the result.
+ */
+__attribute__((visibility("hidden"))) int
+dup2(int from, int to)
+{
+	static volatile int logged;
+	if (!__sync_lock_test_and_set(&logged, 1)) {
+		ngl_logc('E', "SYS", "dup2(%d, %d) refused (the sandbox would kill this process), caller %p", from, to,
+		    __builtin_return_address(0));
+	}
+	errno = EPERM;
+	return -1;
+}
+
 static pthread_mutex_t init_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct pipe_frontend_screen *fscreen;
 static bool tried, soft;
