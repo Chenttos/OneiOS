@@ -151,6 +151,19 @@ plugin() {
   local exe=$mesa_build/$TARGET/OneiOSRadeonGL.bin probe=$mesa_build/$TARGET/oneios-gl-probe
   [ -f "$exe" ] || { echo "metal-amd-gl: no $exe (build.sh mesa-ios, or the guest Mesa stage's build)" >&2; exit 1; }
   ios_env
+  # A bundle that still imports dup2 is one built before patch 0005 dropped the stderr redirection of the screen
+  # creation (PR #155): under backboardd's sandbox the syscall ends the process with SIGKILL, launchd restarts it, and
+  # the screen stays black (phone 2026-12-09: backboardd killed 31 times, 10 ms after "RG I GATE"). Never package it.
+  # ONEIOS_GL_ALLOW_DUP2=1 skips the check for a Mesa tree whose other code imports it legitimately.
+  local nm_tool
+  nm_tool=$(command -v llvm-nm || command -v nm || true)
+  if [ -n "$nm_tool" ] && [ "${ONEIOS_GL_ALLOW_DUP2:-0}" != 1 ] &&
+     "$nm_tool" -u "$exe" 2>/dev/null | grep -Eq '(^|[[:space:]])_dup2$'; then
+    echo "metal-amd-gl: $exe imports dup2: it was built from a Mesa tree without patch 0005's Darwin guard" >&2
+    echo "metal-amd-gl: remove the Mesa tree and build directory so the patches are applied again, then rebuild" >&2
+    echo "metal-amd-gl: (userland/metal-amd/build.sh mesa); ONEIOS_GL_ALLOW_DUP2=1 skips this check" >&2
+    exit 1
+  fi
   . "$ROOT/scripts/lib/oneios-tool.sh"
   oneios_tool "$ROOT"
   local bundle=$OUT/OneiOSRadeonGL.bundle
