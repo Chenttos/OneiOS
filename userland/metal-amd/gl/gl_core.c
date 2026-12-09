@@ -22,6 +22,7 @@
  */
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,6 +32,7 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <sys/sysctl.h>
+#include <sys/time.h>
 #endif
 
 #include "pipe/p_screen.h"
@@ -536,6 +538,60 @@ new_surface(int w, int h)
 }
 
 /*
+ * Crash-loop breaker (backboardd only). A screen creation that kills the process (phone 2026-12-09: SIGKILL in the
+ * bundle, backboardd restarted 31 times, black screen) must cost one restart, not the whole session. Before the
+ * screen is made a marker holding this boot's kern.boottime is written; ngl_gate removes it when ngl_init returns.
+ * A marker of this boot found at the next start means the last attempt never returned: the gate stays closed and
+ * CoreAnimation keeps its CPU renderer. A new boot has a new stamp, so GL is tried again. Where the marker cannot be
+ * written (sandbox) nothing changes: it fails open, as before.
+ */
+#define NGL_BREAKER_PATH "/private/var/tmp/oneios-gl-init"
+
+static bool
+breaker_stamp(char *out, size_t size)
+{
+#ifdef __APPLE__
+	struct timeval tv;
+	size_t len = sizeof(tv);
+	if (sysctlbyname("kern.boottime", &tv, &len, NULL, 0) != 0) {
+		return false;
+	}
+	snprintf(out, size, "%lld", (long long)tv.tv_sec);
+	return true;
+#else
+	(void)out;
+	(void)size;
+	return false;
+#endif
+}
+
+static bool
+breaker_tripped(const char *stamp)
+{
+	char old[64] = "";
+	FILE *f = fopen(NGL_BREAKER_PATH, "r");
+	if (f == NULL) {
+		return false;
+	}
+	if (fgets(old, sizeof(old), f) == NULL) {
+		old[0] = 0;
+	}
+	fclose(f);
+	return strcmp(old, stamp) == 0;
+}
+
+static void
+breaker_arm(const char *stamp)
+{
+	int fd = open(NGL_BREAKER_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	if (fd >= 0) {
+		(void)write(fd, stamp, strlen(stamp));
+		(void)fsync(fd);
+		close(fd);
+	}
+}
+
+/*
  * Whether this process gets OneiOSRadeonGL (asked once, from gldInitializeLibrary). A closed gate leaves OpenGLES as
  * it was without us: GLEngine's table, our gldChoosePixelFormat refuses, EAGLContexts are nil, and CoreAnimation
  * keeps its CPU renderer (CA::WindowServer::EAGLServer::renderer() finds no context).
@@ -577,11 +633,24 @@ ngl_gate(const char *prog, const char *bundle_dir, const char **why)
 			return false;
 		}
 	}
-	if (!ngl_init()) {
+	bool pre = strcmp(prog, "backboardd") == 0;
+	char stamp[64];
+	bool breaker = pre && fscreen == NULL && !tried && breaker_stamp(stamp, sizeof(stamp));
+	if (breaker) {
+		if (breaker_tripped(stamp)) {
+			*why = "the last screen creation of this boot never returned (crash-loop breaker): CPU composition";
+			return false;
+		}
+		breaker_arm(stamp);
+	}
+	bool have_screen = ngl_init();
+	if (breaker) {
+		unlink(NGL_BREAKER_PATH);
+	}
+	if (!have_screen) {
 		*why = ngl_no_screen_why();
 		return false;
 	}
-	bool pre = strcmp(prog, "backboardd") == 0;
 	if (getenv("ONEIOS_GL_PREFLIGHT") != NULL && getenv("ONEIOS_GL_PREFLIGHT")[0] != 0) {
 		pre = ngl_env_on("ONEIOS_GL_PREFLIGHT", false);
 	}
