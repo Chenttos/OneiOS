@@ -113,9 +113,7 @@ rwa_unlock(int *guard)
    int rwa_guard_ __attribute__((cleanup(rwa_unlock), unused)) = 0
 
 /* Ten seconds (two until 2026-12-09: on the Galaxy A56 chronod's command buffers were failed at two, and later
- * submissions still retired). A dispatch nobody waited for is not a result, and on this GPU one timeout wedges the
- * core for the rest of the boot, so every later dispatch would be vacuous too (docs/dev/air.md section 5).
- */
+ * submissions still retired). */
 #define RWA_FENCE_TIMEOUT_NS 10000000000ull
 
 /* How many texture slots a dispatch fills, and the bound is not Gallium's 32: sixteen
