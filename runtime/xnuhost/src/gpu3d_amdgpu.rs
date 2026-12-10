@@ -189,6 +189,9 @@ pub struct Probe {
     pub capset: Vec<u8>,
     pub gb_addr_config: u32,
     pub gfx_ver: (u32, u32),
+    /// Raw HW_IP_INFO of each IP with rings, for the diagnostic log line: (IP type, hw_ip_version_major, hw_ip_version_minor,
+    /// ip_discovery_version, available_rings).
+    pub ip_raw: Vec<(u32, u32, u32, u32, u32)>,
     pub marketing: String,
 }
 
@@ -307,9 +310,11 @@ pub fn probe(dev: &dyn Dev, fd: RawFd) -> Result<Probe, String> {
     // The rings (amdgpu_renderer_create: HW_IP_INFO of each IP type, instance 0).
     let mut rings = Vec::new();
     let mut gfx_ver = (0u32, 0u32);
+    let mut ip_raw = Vec::new();
     for ip in 0..AMDGPU_HW_IP_NUM {
         let mut hw = InfoHwIp::default();
         if info(dev, fd, AMDGPU_INFO_HW_IP_INFO, [ip, 0, 0, 0], &mut hw).is_ok() && hw.available_rings != 0 {
+            ip_raw.push((ip, hw.hw_ip_version_major, hw.hw_ip_version_minor, hw.ip_discovery_version, hw.available_rings));
             if ip == AMDGPU_HW_IP_GFX {
                 gfx_ver = if hw.ip_discovery_version != 0 {
                     ((hw.ip_discovery_version >> 16) & 0xff, (hw.ip_discovery_version >> 8) & 0xff)
@@ -324,7 +329,7 @@ pub fn probe(dev: &dyn Dev, fd: RawFd) -> Result<Probe, String> {
     if timelines == 0 {
         return Err("no IP has rings (AMDGPU_INFO_HW_IP_INFO)".into());
     }
-    Ok(Probe { driver, version, dev: d, rings, timelines, capset: c, gb_addr_config: gb[0], gfx_ver, marketing })
+    Ok(Probe { driver, version, dev: d, rings, timelines, capset: c, gb_addr_config: gb[0], gfx_ver, ip_raw, marketing })
 }
 
 /// The heaps the guest is told of in its shmem (virglrenderer's update_heap_info_in_shmem through libdrm's
@@ -529,6 +534,76 @@ impl Amdgpu {
                 chunk_runs
             ),
         );
+        // The figures Mesa builds its picture of the chip from, as the kernel gave them (zero ones are what Mesa then
+        // makes up): one line for the device, one for the IPs.
+        let bm = |m: &[[u32; 4]; 4]| -> String {
+            m.iter().map(|r| format!("{:x}.{:x}.{:x}.{:x}", r[0], r[1], r[2], r[3])).collect::<Vec<_>>().join("/")
+        };
+        log(
+            1,
+            &format!(
+                "gpu: amdgpu dev_info: chip_rev 0x{:x} ext_rev 0x{:x} pci_rev 0x{:x}; SEs {} SAs/SE {} CUs/SH {} cu_active {} \
+                 cu_ao_mask 0x{:x} cu_bitmap {} cu_ao_bitmap {}; rb_mask 0x{:x} (hi 0x{:x}) num_rb {} gfx_contexts {} \
+                 tcc_blocks {} tcc_disabled 0x{:x}; wave {} vgprs {} lds_dbl_offchip {} tile_steering 0x{:x}",
+                d.chip_rev,
+                d.external_rev,
+                d.pci_rev,
+                d.num_shader_engines,
+                d.num_shader_arrays_per_engine,
+                d.num_cu_per_sh,
+                d.cu_active_number,
+                d.cu_ao_mask,
+                bm(&d.cu_bitmap),
+                bm(&d.cu_ao_bitmap),
+                d.enabled_rb_pipes_mask,
+                d.enabled_rb_pipes_mask_hi,
+                d.num_rb_pipes,
+                d.num_hw_gfx_contexts,
+                d.num_tcc_blocks,
+                d.tcc_disabled_mask,
+                d.wave_front_size,
+                d.num_shader_visible_vgprs,
+                d.gc_double_offchip_lds_buf,
+                d.pa_sc_tile_steering_override
+            ),
+        );
+        log(
+            1,
+            &format!(
+                "gpu: amdgpu dev_info 2: clk engine {}-{} mem {}-{} counter {}; caches tcp {} sqc_d {} sqc_i {} gl1c {} \
+                 gl2c {} mall {} sqc/wgp {}; vram type {} width {} ce_ram {} shadow {}/{} csa {}/{} userq_ip_mask 0x{:x} \
+                 ids_flags 0x{:x}",
+                d.min_engine_clock,
+                d.max_engine_clock,
+                d.min_memory_clock,
+                d.max_memory_clock,
+                d.gpu_counter_freq,
+                d.tcp_cache_size,
+                d.sqc_data_cache_size,
+                d.sqc_inst_cache_size,
+                d.gl1c_cache_size,
+                d.gl2c_cache_size,
+                d.mall_size,
+                d.num_sqc_per_wgp,
+                d.vram_type,
+                d.vram_bit_width,
+                d.ce_ram_size,
+                d.shadow_size,
+                d.shadow_alignment,
+                d.csa_size,
+                d.csa_alignment,
+                d.userq_ip_mask,
+                d.ids_flags
+            ),
+        );
+        let ips: Vec<String> = probe
+            .ip_raw
+            .iter()
+            .map(|(ip, major, minor, disc, avail)| {
+                format!("{} hw {major}.{minor} discovery 0x{disc:08x} rings 0x{avail:x}", ip_name(*ip))
+            })
+            .collect();
+        log(1, &format!("gpu: amdgpu hw ips: {}", ips.join("; ")));
         Ok(Amdgpu {
             dev,
             node: node.to_owned(),
