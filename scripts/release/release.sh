@@ -57,6 +57,21 @@ FORK_REPO=akshaynexus/OneOS
 KEYSTORE=$ROOT/secrets/oneios-debug.keystore
 die() { echo "release: $*" >&2; exit 1; }
 
+# A GL bundle that imports dup2 was built from a Mesa tree without patch 0005's Darwin guard: backboardd's sandbox denies
+# syscall 90 and kills the process (phone 2026-12-09 and 2026-12-10, black screen). userland/metal-amd/gl/build.sh checks
+# the bundle it packages, but --metal-amd-dir takes a bundle built before, so the runtime refuses it here as well.
+# ONEIOS_GL_ALLOW_DUP2=1 skips the check. Without an nm that reads Mach-O the bundle is not checked (a warning says so).
+refuse_dup2() {
+  local exe=$1 nm_tool imports
+  [ "${ONEIOS_GL_ALLOW_DUP2:-0}" != 1 ] || return 0
+  nm_tool=$(command -v llvm-nm || command -v nm || true)
+  [ -n "$nm_tool" ] || { echo "release: no nm: $exe not checked for dup2" >&2; return 0; }
+  imports=$("$nm_tool" -u "$exe" 2>/dev/null) || { echo "release: $nm_tool cannot read $exe: not checked for dup2" >&2; return 0; }
+  if printf '%s\n' "$imports" | grep -Eq '(^|[[:space:]])_dup2$'; then
+    die "$exe imports dup2: it was built from a Mesa tree without patch 0005's Darwin guard and backboardd's sandbox kills it. Build it again from a clean tree (rm -rf the Mesa tree and build directory, then userland/metal-amd/build.sh mesa); ONEIOS_GL_ALLOW_DUP2=1 skips this check"
+  fi
+}
+
 VERSION= PUBLISH=1 RUNTIME=1 APK=1 TESTS=1 METAL=build METAL_RT=rt METAL_FROM= METAL_MORE_FROM= METAL_AMD=build METAL_AMD_FROM=
 # The iOS builds the Metal plug-in is built for: the default first (lib/guest/), then each other (lib/guest/<build>/;
 # userland/metal/hooks/<device>-<build>.json).
@@ -96,6 +111,7 @@ if [ "$METAL_AMD" = dir ]; then
   METAL_AMD_FROM=$(cd "$METAL_AMD_FROM" 2>/dev/null && pwd) || die "--metal-amd-dir: no such folder"
   [ -f "$METAL_AMD_FROM/OneiOSRadeonMetal.bundle/OneiOSRadeonMetal" ] && [ -f "$METAL_AMD_FROM/gl/OneiOSRadeonGL.bundle/OneiOSRadeonGL" ] \
     || die "--metal-amd-dir $METAL_AMD_FROM holds no OneiOSRadeonMetal.bundle and gl/OneiOSRadeonGL.bundle"
+  refuse_dup2 "$METAL_AMD_FROM/gl/OneiOSRadeonGL.bundle/OneiOSRadeonGL"
 fi
 if [ "$METAL" = dir ]; then
   METAL_FROM=$(cd "$METAL_FROM" 2>/dev/null && pwd) || die "--metal-dir: no such folder"
@@ -291,6 +307,7 @@ lane_runtime() {
   case $METAL_AMD in
     build)
       cached_build metal-a56 "$(plugin_key a56 userland/metal-amd "${tools[@]}" ext:mesa-droidvm)" "$ga" a56_build "$ga"
+      refuse_dup2 "$ga/gl/OneiOSRadeonGL.bundle/OneiOSRadeonGL"
       guest+=(METAL_AMD_DIR="$ga" REQUIRE_METAL_AMD=1) ;;
     dir) guest+=(METAL_AMD_DIR="$METAL_AMD_FROM" REQUIRE_METAL_AMD=1) ;;
     none) echo "--no-metal-amd: no A56 GPU plug-ins in this runtime" ;;
