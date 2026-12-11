@@ -1109,3 +1109,12 @@ source here is therefore already right, and the bundle on the phone was built fr
 - No rebuild: put `oneios-gpu-amd-gl=0` into the `boot-args` of the image's `xnuhost.conf` (CPU composition), or
   create an empty file `off` inside `OneiOSRadeonGL.bundle` of the staged GPU add-on (the gate closes in every process).
 - Proof on the next boot: no `sheng-exc: backboardd` lines, then `RG I SCR GLES 3.1 ...` and `RG I GATE preflight PASS`.
+- The runtime build refuses such a bundle too (`scripts/release/release.sh`, `refuse_dup2`): `--metal-amd-dir` took a
+  bundle built before without looking at it, so a stale one could still reach the runtime. `ONEIOS_GL_ALLOW_DUP2=1`
+  skips it, as for `gl/build.sh`.
+- Phone 2026-12-10 (`oneios-bug-report-20261210-171057`): the add-on staged on the phone was such a bundle (GL entry
+  CDHash `2935e98f474dc7c0f3afd035597a2313f1b7aa3d`, `bl _dup2` at file offsets `0x240d4` and `0x2410c`, the first is the
+  `backboardd` crash). Without a rebuild, those two instructions become `mov w0, #0` and the bundle is signed again
+  (CDHash `086afd212cff3dadbac61d88478f168a93971307`); the stderr of the screen creation then stays uncaptured. Staging
+  without `oneios-tool`: `scripts/phone/install-gpuaddon.py` (Termux, root; backup, `--dry-run`, `--rollback DIR`), which
+  does what `oneios-tool phone addon FILE --cdhashes LIST` does.
